@@ -25,6 +25,9 @@ on:
         description: Publish a GitHub Release after successful validation
         type: boolean
         default: true
+  schedule:
+    # 每 15 分钟检查上游最新正式版 Release，发现新版本时自动构建并发布。
+    - cron: '*/15 * * * *'
 
 permissions:
   contents: read
@@ -33,10 +36,17 @@ defaults:
   run:
     shell: bash
 
+# 同一时间只运行一个构建流程，避免定时检查和手动触发重复构建同一版本。
+concurrency:
+  group: aseprite-build-${{ inputs.aseprite_version || 'default' }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     runs-on: ubuntu-24.04
     outputs:
+      should_build: ${{ steps.config.outputs.should_build }}
+      publish_release: ${{ steps.config.outputs.publish_release }}
       aseprite_version: ${{ steps.config.outputs.aseprite_version }}
       skia_version: ${{ steps.config.outputs.skia_version }}
       matrix: ${{ steps.config.outputs.matrix }}
@@ -45,23 +55,98 @@ jobs:
       - name: Resolve configuration
         id: config
         env:
+          EVENT_NAME: ${{ github.event_name }}
           TARGET: ${{ inputs.target }}
           ASEPRITE_OVERRIDE: ${{ inputs.aseprite_version }}
           SKIA_OVERRIDE: ${{ inputs.skia_version }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          args=(resolve --target "$TARGET")
-          if [[ -n "$ASEPRITE_OVERRIDE" ]]; then args+=(--aseprite-version "$ASEPRITE_OVERRIDE"); fi
-          if [[ -n "$SKIA_OVERRIDE" ]]; then args+=(--skia-version "$SKIA_OVERRIDE"); fi
-          config=$(bash tools/aseprite/build.sh "${args[@]}")
-          jq -r '"aseprite_version=\(.aseprite_version)", "skia_version=\(.skia_version)", "matrix=\(.matrix | tojson)"' \
-            <<< "$config" >> "$GITHUB_OUTPUT"
-          # Markdown 代码围栏是字面文本，不能当作 Shell 命令替换执行。
-          # shellcheck disable=SC2016
-          printf '### Build configuration\n```json\n%s\n```\n' "$config" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          should_build=true
+          publish_release=true
+          if [[ "$EVENT_NAME" == schedule ]]; then
+            # 定时运行跟随上游最新正式版；本仓库已发布该版本时直接跳过。
+            release_json=$(curl --fail --silent --show-error --location --retry 3 \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'User-Agent: aseprite-toolbox' \
+              https://api.github.com/repos/aseprite/aseprite/releases/latest)
+            latest_tag=$(jq -r '.tag_name // empty' <<< "$release_json")
+            prerelease=$(jq -r '.prerelease' <<< "$release_json")
+            draft=$(jq -r '.draft' <<< "$release_json")
+            if [[ -z "$latest_tag" || "$prerelease" != false || "$draft" != false ]]; then
+              echo 'Latest upstream release is missing, a prerelease, or a draft' >&2
+              exit 1
+            fi
+            if [[ ! "$latest_tag" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+              printf 'Unsupported upstream release tag: %s\n' "$latest_tag" >&2
+              exit 1
+            fi
+            if gh release view "aseprite-$latest_tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+              printf 'Release aseprite-%s already exists; skipping scheduled build.\n' "$latest_tag"
+              should_build=false
+              publish_release=false
+              aseprite_version=$latest_tag
+              skia_version=
+              matrix=$(bash tools/aseprite/build.sh resolve | jq -c '.matrix')
+            else
+              laf_sha=$(curl --fail --silent --show-error --location --retry 3 \
+                -H 'Accept: application/vnd.github+json' \
+                -H 'User-Agent: aseprite-toolbox' \
+                "https://api.github.com/repos/aseprite/aseprite/contents/laf?ref=$latest_tag" \
+                | jq -r '.sha // empty')
+              if [[ ! "$laf_sha" =~ ^[a-f0-9]{40}$ ]]; then
+                printf 'Could not resolve the laf submodule for %s\n' "$latest_tag" >&2
+                exit 1
+              fi
+              resolved_skia=$(curl --fail --silent --show-error --location --retry 3 \
+                "https://raw.githubusercontent.com/aseprite/laf/$laf_sha/misc/skia-tag.txt" \
+                | tr -d '\r\n')
+              if [[ ! "$resolved_skia" =~ ^m[0-9]+-[a-f0-9]+$ ]]; then
+                printf 'Unsupported Skia tag for %s: %s\n' "$latest_tag" "$resolved_skia" >&2
+                exit 1
+              fi
+              aseprite_version=$latest_tag
+              skia_version=$resolved_skia
+              config=$(bash tools/aseprite/build.sh resolve --target all \
+                --aseprite-version "$aseprite_version" --skia-version "$skia_version")
+              matrix=$(jq -c '.matrix' <<< "$config")
+            fi
+          else
+            target=${TARGET:-all}
+            publish_release=${PUBLISH_RELEASE:-true}
+            args=(resolve --target "$target")
+            if [[ -n "$ASEPRITE_OVERRIDE" ]]; then args+=(--aseprite-version "$ASEPRITE_OVERRIDE"); fi
+            if [[ -n "$SKIA_OVERRIDE" ]]; then args+=(--skia-version "$SKIA_OVERRIDE"); fi
+            config=$(bash tools/aseprite/build.sh "${args[@]}")
+            aseprite_version=$(jq -r '.aseprite_version' <<< "$config")
+            skia_version=$(jq -r '.skia_version' <<< "$config")
+            matrix=$(jq -c '.matrix' <<< "$config")
+          fi
+          {
+            printf 'should_build=%s\n' "$should_build"
+            printf 'publish_release=%s\n' "$publish_release"
+            printf 'aseprite_version=%s\n' "$aseprite_version"
+            printf 'skia_version=%s\n' "$skia_version"
+            printf 'matrix=%s\n' "$matrix"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$should_build" == true ]]; then
+            config=$(jq -cn --arg aseprite_version "$aseprite_version" \
+              --arg skia_version "$skia_version" --argjson matrix "$matrix" \
+              '{aseprite_version: $aseprite_version, skia_version: $skia_version, matrix: $matrix}')
+            # Markdown 代码围栏是字面文本，不能当作 Shell 命令替换执行。
+            # shellcheck disable=SC2016
+            printf '### Build configuration\n```json\n%s\n```\n' "$config" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### Upstream check\nRelease aseprite-%s already exists; no build started.\n' \
+              "$aseprite_version" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   build:
     name: Build ${{ matrix.target }}
     needs: prepare
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -73,13 +158,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang cmake ninja-build unzip \
+          sudo apt-get install --yes clang cmake ninja-build unzip dpkg \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
       - name: Initialize MSVC x64
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1.13.0
         with:
           arch: x64
+      - name: Ensure Inno Setup on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $installed = (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -or (Test-Path 'C:\Program Files\Inno Setup 6\ISCC.exe')
+          if (-not $iscc -and -not $installed) {
+            choco install innosetup --yes --no-progress
+          }
       - name: Ensure Ninja on Windows
         if: runner.os == 'Windows'
         run: |
@@ -88,7 +182,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           if ! command -v ninja >/dev/null; then brew install ninja; fi
-      - name: Build and test the extracted ZIP
+      - name: Build, test, and package
         env:
           TARGET: ${{ matrix.target }}
           ASEPRITE_VERSION: ${{ needs.prepare.outputs.aseprite_version }}
@@ -96,11 +190,11 @@ jobs:
         run: |
           bash tools/aseprite/build.sh build --target "$TARGET" \
             --aseprite-version "$ASEPRITE_VERSION" --skia-version "$SKIA_VERSION"
-      - name: Save verified ZIP
+      - name: Save verified packages
         uses: actions/upload-artifact@v7.0.2
         with:
           name: aseprite-${{ matrix.target }}
-          path: dist/*.zip
+          path: dist/*
           archive: true
           if-no-files-found: error
           retention-days: 30
@@ -108,7 +202,7 @@ jobs:
   publish:
     name: Publish Release
     needs: [prepare, build]
-    if: ${{ inputs.publish_release }}
+    if: ${{ !cancelled() && needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish_release == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -131,14 +225,22 @@ jobs:
         run: |
           files=()
           while IFS= read -r target; do
-            file=".work/artifacts/Aseprite-$ASEPRITE_VERSION-$target.zip"
-            [[ -s "$file" ]] || { printf 'Missing artifact: %s\n' "$file" >&2; exit 1; }
-            files+=("$file")
+            zip=".work/artifacts/Aseprite-$ASEPRITE_VERSION-$target.zip"
+            [[ -s "$zip" ]] || { printf 'Missing artifact: %s\n' "$zip" >&2; exit 1; }
+            files+=("$zip")
+            case "$target" in
+              windows-x64) installer=".work/artifacts/Aseprite-$ASEPRITE_VERSION-$target-installer.exe" ;;
+              linux-x64) installer=".work/artifacts/Aseprite-$ASEPRITE_VERSION-$target.deb" ;;
+              macos-arm64|macos-x64) installer=".work/artifacts/Aseprite-$ASEPRITE_VERSION-$target.dmg" ;;
+              *) printf 'Unknown target: %s\n' "$target" >&2; exit 1 ;;
+            esac
+            [[ -s "$installer" ]] || { printf 'Missing artifact: %s\n' "$installer" >&2; exit 1; }
+            files+=("$installer")
           done < <(jq -r '.include[].target' <<< "$MATRIX")
           ((${#files[@]})) || { echo 'No artifacts selected' >&2; exit 1; }
           tag="aseprite-$ASEPRITE_VERSION"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            printf 'Personal build of Aseprite %s.\n\nUpstream: https://github.com/aseprite/aseprite/releases/tag/%s\n\nSee build-info.txt inside each ZIP for its source version, Skia version, toolbox commit, and build time.\n' \
+            printf 'Personal build of Aseprite %s.\n\nUpstream: https://github.com/aseprite/aseprite/releases/tag/%s\n\nEach platform provides a portable ZIP archive and an installer: Windows installer (.exe), macOS disk image (.dmg), and Linux package (.deb).\n\nSee build-info.txt in each download for its source version, Skia version, toolbox commit, and build time.\n' \
               "$ASEPRITE_VERSION" "$ASEPRITE_VERSION" > .work/release-notes.md
             gh release create "$tag" --target "$GITHUB_SHA" --draft \
               --title "Aseprite $ASEPRITE_VERSION" --notes-file .work/release-notes.md

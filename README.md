@@ -4,12 +4,11 @@
 
 ## 现有能力
 
-- 手动构建 Windows x64、Linux x64、macOS arm64 和 macOS Intel 版本。
-- 使用仓库固定的 Aseprite / Skia 版本，支持本次运行覆盖。
-- 对最终 ZIP 解压后的程序执行版本和 Lua 批处理检查。
+- 手动或定时跟随上游最新正式版，构建 Windows x64、Linux x64、macOS arm64 和 macOS Intel 版本。
+- 每个平台同时提供免安装 ZIP 和安装包：Windows 安装程序、macOS DMG、Linux DEB。
+- 使用仓库固定的 Aseprite / Skia 版本作为手动与本地构建的默认值，支持本次运行覆盖。
+- 对最终产物执行版本、Lua 批处理检查，并校验安装包内容。
 - 保存 Actions Artifact，并按需发布、更新 GitHub Release。
-
-- [延时绘画插件](extensions/timelapse-recorder/README.md)：按作品记录静态绘画过程、自动续录并通过 FFmpeg 导出 MP4。
 
 ## 目录导航
 
@@ -25,13 +24,13 @@
 
 ## 构建与下载
 
-在 GitHub 的 **Actions → Build Aseprite → Run workflow** 中选择平台，然后运行。默认构建全部平台并发布 Release；只想验证构建时，关闭 `publish_release`。
+工作流每 15 分钟检查一次上游 Aseprite 最新正式版 Release；发现本仓库还没有对应 Release 的新版本时，会自动解析该版本要求的 Skia 版本并构建、发布全部平台。也可以手动打开 **Actions → Build Aseprite → Run workflow**，选择平台、版本和是否发布。
 
-- 长期下载：仓库的 **Releases**，tag 为 `aseprite-<上游版本>`。
+- 长期下载：仓库的 **Releases**，tag 为 `aseprite-<上游版本>`，包含免安装 ZIP 和各平台安装包。
 - 本次运行下载：Actions 运行页面的 **Artifacts**，保留 30 天。
-- 固定版本：[`tools/aseprite/versions.env`](tools/aseprite/versions.env)。
+- 手动与本地构建默认版本：[`tools/aseprite/versions.env`](tools/aseprite/versions.env)。
 
-完整参数、本地构建、更新版本和排错见 [构建说明](docs/build.md)。日常 push / PR 只运行静态检查，不执行完整编译。
+完整参数、定时跟随机制、本地构建、更新版本和排错见 [构建说明](docs/build.md)。日常 push / PR 只运行静态检查，不执行完整编译。
 
 ## 维护边界
 
