@@ -26,8 +26,8 @@ on:
         type: boolean
         default: true
   schedule:
-    # 每 15 分钟检查上游最新正式版 Release，发现新版本时自动构建并发布。
-    - cron: '*/15 * * * *'
+    # 每 15 分钟检查上游最新正式版 Release，错开整点以降低平台调度延迟。
+    - cron: '3,18,33,48 * * * *'
 
 permissions:
   contents: read
@@ -36,9 +36,9 @@ defaults:
   run:
     shell: bash
 
-# 同一时间只运行一个构建流程，避免定时检查和手动触发重复构建同一版本。
+# 同一分支同一时间只运行一个构建流程，避免定时检查和手动触发重复构建同一版本。
 concurrency:
-  group: aseprite-build-${{ inputs.aseprite_version || 'default' }}
+  group: aseprite-build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
